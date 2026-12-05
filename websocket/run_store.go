@@ -183,25 +183,6 @@ func (s *RunStore) GetRun(sessionID, runID string) (RunRecord, bool, error) {
 	return RunRecord{}, false, nil
 }
 
-// UpsertRun supports legacy callers and explicit replacement. Request admission
-// must use CreateRun to obtain idempotent creation semantics.
-func (s *RunStore) UpsertRun(run RunRecord) error {
-	entry := s.session(run.SessionID)
-	entry.mu.Lock()
-	defer entry.mu.Unlock()
-	if err := s.loadLocked(entry); err != nil {
-		return err
-	}
-	run = cloneRun(run)
-	if err := s.appendLocked(entry, journalRecord{Run: &run}); err != nil {
-		return err
-	}
-	entry.setRun(run)
-	s.pruneLocked(entry)
-	s.maintainLocked(entry)
-	return nil
-}
-
 func (s *RunStore) UpdateRun(sessionID, runID string, update func(*RunRecord)) error {
 	entry := s.session(sessionID)
 	entry.mu.Lock()

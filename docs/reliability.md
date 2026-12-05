@@ -46,14 +46,13 @@ by request validation errors.
 
 ## Atomic run acceptance
 
-Use `RunStore.CreateRun`, not `UpsertRun`, for request admission. Creation is
+Use `RunStore.CreateRun` for request admission. Creation is
 atomic for one store instance and durable before `created=true` is returned.
 The identity is `(session_id, id)`; input comparison includes message, stream,
 iteration limit, profile and attachments. An identical retry returns the existing
 record without resetting state. Different input returns `ErrRunConflict`.
 
-`GetRun` returns an independent copy. `UpsertRun` remains available for existing
-administrative callers. One runtime owns the store directory; concurrent
+`GetRun` returns an independent copy. One runtime owns the store directory; concurrent
 processes writing the same directory are not a supported deployment model.
 This acceptance contract does not make external tool side effects transactional
 across a process crash. Hosts still own task checkpoint and execution recovery.
