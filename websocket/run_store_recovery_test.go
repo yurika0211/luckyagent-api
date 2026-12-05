@@ -14,13 +14,13 @@ func TestRecoveryScanLeavesEventHistoryLazy(t *testing.T) {
 	dir := t.TempDir()
 	store := NewRunStore(dir)
 	run := RunRecord{ID: "active", SessionID: "session", State: "running", TaskID: "task", MaxIter: 7, Attachments: []gateway.Attachment{{}}}
-	if err := store.UpsertRun(run); err != nil {
+	if _, _, err := store.CreateRun(run); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.AppendEvent("session", "active", &Message{ID: "event"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpsertRun(RunRecord{ID: "done", SessionID: "completed", State: "completed"}); err != nil {
+	if _, _, err := store.CreateRun(RunRecord{ID: "done", SessionID: "completed", State: "completed"}); err != nil {
 		t.Fatal(err)
 	}
 	restored := NewRunStore(dir)
@@ -69,7 +69,7 @@ func TestRecoveryScanSupportsFieldOrderAndSkipsTemporaryFiles(t *testing.T) {
 func TestRecoveryUsesCachedAndMemoryOnlyRuns(t *testing.T) {
 	for _, root := range []string{"", t.TempDir()} {
 		store := NewRunStore(root)
-		if err := store.UpsertRun(RunRecord{ID: "r", SessionID: "s", State: "running", Attachments: []gateway.Attachment{{FileName: "original.png"}}}); err != nil {
+		if _, _, err := store.CreateRun(RunRecord{ID: "r", SessionID: "s", State: "running", Attachments: []gateway.Attachment{{FileName: "original.png"}}}); err != nil {
 			t.Fatal(err)
 		}
 		if root != "" {

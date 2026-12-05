@@ -9,7 +9,7 @@ func TestRunStoreSurvivesRestartAndPreservesReconnectHistory(t *testing.T) {
 	dir := t.TempDir()
 	store := NewRunStore(dir)
 	now := time.Now()
-	if err := store.UpsertRun(RunRecord{ID: "run1", SessionID: "s1", State: "running", CreatedAt: now, UpdatedAt: now}); err != nil {
+	if _, _, err := store.CreateRun(RunRecord{ID: "run1", SessionID: "s1", State: "running", CreatedAt: now, UpdatedAt: now}); err != nil {
 		t.Fatal(err)
 	}
 	for _, id := range []string{"e1", "e2"} {
