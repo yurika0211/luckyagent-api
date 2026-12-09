@@ -173,20 +173,34 @@ func TestRunStoreDoesNotIgnoreCorruptJournalMiddle(t *testing.T) {
 		t.Fatal(err)
 	}
 	restored := NewRunStore(store.root)
-	if _, _, err := restored.GetRun("s", "r"); err == nil {
-		t.Fatal("corrupt middle was silently accepted")
+	run, found, err := restored.GetRun("s", "r")
+	if err != nil || !found || run.State != "interrupted" {
+		t.Fatalf("salvaged GetRun = (%#v, found=%v, err=%v), want interrupted", run, found, err)
 	}
-	if _, err := restored.ReplayForReconnectWithError("s", ""); err == nil {
-		t.Fatal("corrupt replay was reported as successful")
+	reconnEvents, err := restored.ReplayForReconnectWithError("s", "")
+	gapErr, ok := IsSequenceGap(err)
+	if !ok || !errors.Is(err, ErrSequenceGap) {
+		t.Fatalf("corrupt reconnect replay err = %v, want *SequenceGapError", err)
 	}
-	if _, err := restored.ReplayWithError("s", ""); err == nil {
-		t.Fatal("corrupt full replay was reported as successful")
+	if len(reconnEvents) != 1 || reconnEvents[0].ID != "first" {
+		t.Fatalf("pre-corruption reconnect events = %#v, want [first]", reconnEvents)
 	}
-	if _, _, err := restored.CreateRun(testRun("s", "another")); err == nil {
-		t.Fatal("accepted mutation after corruption")
+	fullEvents, err := restored.ReplayWithError("s", "")
+	if _, ok := IsSequenceGap(err); !ok || len(fullEvents) != 1 || fullEvents[0].ID != "first" {
+		t.Fatalf("corrupt full replay = (%#v, %v), want [first] + SequenceGapError", fullEvents, err)
 	}
-	if after, _ := os.ReadFile(path); !bytes.Equal(after, corrupt) {
-		t.Fatal("corrupt middle was truncated")
+	if gapErr.IsolatedFile == "" {
+		t.Fatal("expected isolated archive file in SequenceGapError")
+	}
+	archived, readErr := os.ReadFile(store.root + "/" + gapErr.IsolatedFile)
+	if readErr != nil || !bytes.Equal(archived, corrupt) {
+		t.Fatalf("isolated archive mismatch: err=%v len=%d", readErr, len(archived))
+	}
+	if active := restored.Restoreable(); len(active) != 0 {
+		t.Fatalf("corrupted historical run must not auto-resume: %#v", active)
+	}
+	if _, created, err := restored.CreateRun(testRun("s", "another")); err != nil || !created {
+		t.Fatalf("CreateRun after gap isolation = (created=%v, err=%v), want created=true err=nil", created, err)
 	}
 }
 

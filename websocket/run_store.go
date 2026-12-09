@@ -16,7 +16,89 @@ import (
 
 const runStoreRetention = 7 * 24 * time.Hour
 
-var ErrRunConflict = errors.New("websocket run id already used with different input")
+var (
+	ErrRunConflict = errors.New("websocket run id already used with different input")
+	ErrSequenceGap = errors.New("websocket journal sequence gap")
+)
+
+// SequenceGap records a non-contiguous journal interval detected and isolated
+// during recovery. Sequence allocation continues strictly above HighWaterSeq.
+type SequenceGap struct {
+	FromSeq      uint64    `json:"from_seq"`
+	ToSeq        uint64    `json:"to_seq,omitempty"`
+	ContinuousTo uint64    `json:"continuous_to,omitempty"`
+	ActualSeq    uint64    `json:"actual_seq,omitempty"`
+	HighWaterSeq uint64    `json:"high_water_seq"`
+	ByteOffset   int64     `json:"byte_offset,omitempty"`
+	IsolatedFile string    `json:"isolated_file,omitempty"`
+	Reason       string    `json:"reason,omitempty"`
+	DetectedAt   time.Time `json:"detected_at,omitempty"`
+}
+
+// SequenceGapError describes a durable-stream discontinuity encountered while
+// replaying across a journal gap or isolated corrupted segment.
+type SequenceGapError struct {
+	SessionID        string
+	ExpectedSeq      uint64
+	ActualSeq        uint64
+	ContinuousEndSeq uint64
+	HighWaterSeq     uint64
+	ByteOffset       int64
+	IsolatedFile     string
+	Reason           string
+}
+
+func (e *SequenceGapError) Error() string {
+	if e == nil {
+		return ErrSequenceGap.Error()
+	}
+	reason := e.Reason
+	if reason == "" {
+		reason = "sequence_gap"
+	}
+	if e.ActualSeq > 0 {
+		return fmt.Sprintf("websocket journal %s at byte %d: session %q expected seq %d got %d (high_water=%d)",
+			reason, e.ByteOffset, e.SessionID, e.ExpectedSeq, e.ActualSeq, e.HighWaterSeq)
+	}
+	return fmt.Sprintf("websocket journal %s at byte %d: session %q expected seq %d (high_water=%d)",
+		reason, e.ByteOffset, e.SessionID, e.ExpectedSeq, e.HighWaterSeq)
+}
+
+func (e *SequenceGapError) Unwrap() error { return ErrSequenceGap }
+
+// IsSequenceGap extracts *SequenceGapError from an error chain when present.
+func IsSequenceGap(err error) (*SequenceGapError, bool) {
+	var gapErr *SequenceGapError
+	if errors.As(err, &gapErr) {
+		return gapErr, true
+	}
+	return nil, false
+}
+
+func (g SequenceGap) toError(sessionID string) *SequenceGapError {
+	return &SequenceGapError{
+		SessionID:        sessionID,
+		ExpectedSeq:      g.FromSeq,
+		ActualSeq:        g.ActualSeq,
+		ContinuousEndSeq: g.ContinuousTo,
+		HighWaterSeq:     g.HighWaterSeq,
+		ByteOffset:       g.ByteOffset,
+		IsolatedFile:     g.IsolatedFile,
+		Reason:           g.Reason,
+	}
+}
+
+// ReplayResult provides gap-aware replay metadata for reconnect consumers.
+type ReplayResult struct {
+	SessionID        string
+	Events           []*Message
+	ContinuousEndSeq uint64
+	HighWaterSeq     uint64
+	HasGap           bool
+	Gap              *SequenceGapError
+	Gaps             []SequenceGap
+	ActiveRuns       []RunRecord
+}
 
 type RunRecord struct {
 	ID          string               `json:"id"`
@@ -35,13 +117,17 @@ type RunRecord struct {
 
 // Sequence makes snapshot replacement followed by journal rotation crash safe.
 // Old JSON snapshots without last_sequence are sequence zero.
+// HighWaterSeq tracks the highest sequence ever observed or allocated in the
+// session so isolating a corrupted or gapped tail never reuses sequence numbers.
 type persistedSession struct {
-	Version      int          `json:"version"`
-	SessionID    string       `json:"session_id"`
-	Sequence     uint64       `json:"last_sequence,omitempty"`
-	CheckpointAt time.Time    `json:"checkpoint_at,omitempty"`
-	Runs         []*RunRecord `json:"runs,omitempty"`
-	Events       []*Message   `json:"events,omitempty"`
+	Version      int           `json:"version"`
+	SessionID    string        `json:"session_id"`
+	Sequence     uint64        `json:"last_sequence,omitempty"`
+	HighWaterSeq uint64        `json:"high_water_seq,omitempty"`
+	Gaps         []SequenceGap `json:"gaps,omitempty"`
+	CheckpointAt time.Time     `json:"checkpoint_at,omitempty"`
+	Runs         []*RunRecord  `json:"runs,omitempty"`
+	Events       []*Message    `json:"events,omitempty"`
 }
 
 type runSession struct {
@@ -234,6 +320,7 @@ func (s *RunStore) AppendEvent(sessionID, runID string, msg *Message) error {
 	if err := s.appendLocked(entry, journalRecord{Event: copyMsg}); err != nil {
 		return err
 	}
+	msg.Sequence = copyMsg.Sequence
 	entry.data.Events = append(entry.data.Events, copyMsg)
 	s.maintainLocked(entry)
 	return nil
@@ -283,15 +370,8 @@ func (s *RunStore) Replay(sessionID, lastMessageID string) []*Message {
 
 // ReplayWithError is Replay with explicit durable-stream recovery errors.
 func (s *RunStore) ReplayWithError(sessionID, lastMessageID string) ([]*Message, error) {
-	entry := s.session(sessionID)
-	entry.mu.Lock()
-	defer entry.mu.Unlock()
-	if err := s.loadLocked(entry); err != nil {
-		return nil, err
-	}
-	s.pruneDueLocked(entry)
-	start, _ := replayStart(entry.data.Events, lastMessageID)
-	return cloneEvents(entry.data.Events[start:]), nil
+	result, err := s.replayWithOptions(sessionID, 0, lastMessageID, false)
+	return result.Events, err
 }
 
 func replayStart(events []*Message, lastMessageID string) (int, bool) {
@@ -313,17 +393,116 @@ func (s *RunStore) ReplayForReconnect(sessionID, lastMessageID string) []*Messag
 // ReplayForReconnectWithError exposes recovery failures to callers that must not
 // report a successful reconnect after a corrupt or unreadable durable stream.
 func (s *RunStore) ReplayForReconnectWithError(sessionID, lastMessageID string) ([]*Message, error) {
+	result, err := s.replayWithOptions(sessionID, 0, lastMessageID, true)
+	return result.Events, err
+}
+
+// ReplayReconnect replays contiguous events starting after lastSequence (if > 0)
+// or lastMessageID, preserving pre-gap contiguous events alongside a structured
+// *SequenceGapError when the cursor precedes an isolated gap.
+func (s *RunStore) ReplayReconnect(sessionID string, lastSequence uint64, lastMessageID string) (ReplayResult, error) {
+	return s.replayWithOptions(sessionID, lastSequence, lastMessageID, true)
+}
+
+func (s *RunStore) replayWithOptions(sessionID string, lastSequence uint64, lastMessageID string, reconnectActiveOnly bool) (ReplayResult, error) {
 	entry := s.session(sessionID)
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 	if err := s.loadLocked(entry); err != nil {
-		return nil, err
+		return ReplayResult{SessionID: sessionID}, err
 	}
 	s.pruneDueLocked(entry)
-	if start, found := replayStart(entry.data.Events, lastMessageID); found {
-		return cloneEvents(entry.data.Events[start:]), nil
+
+	start, cursorFound, cursorSeq := resolveReplayCursor(entry.data.Events, lastSequence, lastMessageID)
+	gap, hasGap := firstGapAfterCursor(entry.data.Gaps, cursorSeq)
+
+	var candidates []*Message
+	if reconnectActiveOnly && lastSequence == 0 && !cursorFound {
+		runIDs := activeRunIDs(&entry.data)
+		if hasGap {
+			for runID := range interruptedRunIDs(&entry.data) {
+				runIDs[runID] = true
+			}
+		}
+		candidates = cloneEventsForRuns(entry.data.Events, runIDs)
+	} else {
+		candidates = cloneEvents(entry.data.Events[start:])
 	}
-	return cloneEventsForRuns(entry.data.Events, activeRunIDs(&entry.data)), nil
+
+	result := ReplayResult{
+		SessionID:        entry.data.SessionID,
+		HighWaterSeq:     max(entry.data.Sequence, entry.data.HighWaterSeq),
+		ContinuousEndSeq: entry.data.Sequence,
+		Gaps:             append([]SequenceGap(nil), entry.data.Gaps...),
+		ActiveRuns:       restoreableRunRecords(entry.data.SessionID, entry.data.Runs),
+	}
+	if hasGap {
+		result.Events = eventsBeforeSequence(candidates, gap.FromSeq)
+		result.ContinuousEndSeq = gap.ContinuousTo
+		gapErr := gap.toError(entry.data.SessionID)
+		result.HasGap = true
+		result.Gap = gapErr
+		return result, gapErr
+	}
+	result.Events = candidates
+	return result, nil
+}
+
+func resolveReplayCursor(events []*Message, lastSequence uint64, lastMessageID string) (start int, found bool, cursorSeq uint64) {
+	if lastMessageID != "" {
+		if idx, ok := replayStart(events, lastMessageID); ok {
+			start, found = idx, true
+			if idx > 0 && events[idx-1] != nil {
+				cursorSeq = events[idx-1].Sequence
+			}
+		}
+	}
+	if lastSequence > 0 {
+		cursorSeq = lastSequence
+		if !found || (start > 0 && events[start-1] != nil && events[start-1].Sequence < lastSequence) {
+			start = len(events)
+			for i, ev := range events {
+				if ev != nil && ev.Sequence > lastSequence {
+					start = i
+					break
+				}
+			}
+		}
+		return start, true, cursorSeq
+	}
+	return start, found, cursorSeq
+}
+
+func firstGapAfterCursor(gaps []SequenceGap, cursorSeq uint64) (SequenceGap, bool) {
+	for _, gap := range gaps {
+		if cursorSeq < gap.HighWaterSeq {
+			return gap, true
+		}
+	}
+	return SequenceGap{}, false
+}
+
+func eventsBeforeSequence(events []*Message, limitSeq uint64) []*Message {
+	if len(events) == 0 || limitSeq == 0 {
+		return nil
+	}
+	var filtered []*Message
+	for _, ev := range events {
+		if ev != nil && ev.Sequence < limitSeq {
+			filtered = append(filtered, ev)
+		}
+	}
+	return filtered
+}
+
+func interruptedRunIDs(session *persistedSession) map[string]bool {
+	interrupted := make(map[string]bool)
+	for _, run := range session.Runs {
+		if run != nil && run.State == "interrupted" {
+			interrupted[run.ID] = true
+		}
+	}
+	return interrupted
 }
 
 func activeRunIDs(session *persistedSession) map[string]bool {

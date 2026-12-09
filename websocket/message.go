@@ -3,6 +3,7 @@ package websocket
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	gateway "github.com/yurika0211/luckyagent-gateway"
 	"sync"
 	"time"
@@ -39,12 +40,14 @@ const (
 	TypeUIAction    MessageType = "ui_action"    // client widget intent
 )
 
-// Message WebSocket 消息协议
+// Message WebSocket 消息协议。
+// Sequence 作用域为单个 SessionID 内严格单调递增（>= 1）；0 表示未持久化或旧版服务端消息。
 type Message struct {
 	Type      MessageType     `json:"type"`
 	SessionID string          `json:"session_id,omitempty"`
 	ID        string          `json:"id,omitempty"`        // 消息唯一 ID
 	EventID   string          `json:"event_id,omitempty"`  // 可持久化重放 cursor
+	Sequence  uint64          `json:"sequence,omitempty"`  // 会话内单调序号
 	ParentID  string          `json:"parent_id,omitempty"` // 回复的消息 ID
 	RunID     string          `json:"run_id,omitempty"`    // 所属持久化运行 ID
 	Timestamp time.Time       `json:"timestamp"`
@@ -65,9 +68,23 @@ type LuckyData struct {
 	Action string `json:"action"`
 }
 
-// CancelData 取消进行中的 agent run。空 session_id 表示当前连接绑定的 session。
+// CancelData 取消进行中的 agent run。
+// SessionID 为空表示当前连接绑定的 session。
+// RunID 非空时精确寻址该 run_id（禁止隐式扩大取消范围）；
+// 旧客户端未携带 RunID 时仅在兼容路径下作用于当前绑定会话的活动 run。
 type CancelData struct {
 	SessionID string `json:"session_id,omitempty"`
+	RunID     string `json:"run_id,omitempty"`
+}
+
+// NormalizedRunID returns the trimmed RunID when exact run addressing is used.
+func (c CancelData) NormalizedRunID() string {
+	return strings.TrimSpace(c.RunID)
+}
+
+// HasExactRunTarget reports whether CancelData explicitly addresses a single RunID.
+func (c CancelData) HasExactRunTarget() bool {
+	return c.NormalizedRunID() != ""
 }
 
 // ApprovalResponseData is the client's decision for a pending HITL request.
@@ -194,8 +211,15 @@ type CompactData struct {
 
 // StatusData 状态更新数据
 type StatusData struct {
-	State   string `json:"state"` // "thinking" | "executing" | "idle" | "error"
-	Message string `json:"message,omitempty"`
+	State            string `json:"state"` // "thinking" | "executing" | "idle" | "error"
+	Message          string `json:"message,omitempty"`
+	RunState         string `json:"run_state,omitempty"`
+	Code             string `json:"code,omitempty"`
+	GapFromSeq       uint64 `json:"gap_from_seq,omitempty"`
+	GapToSeq         uint64 `json:"gap_to_seq,omitempty"`
+	ByteOffset       int64  `json:"byte_offset,omitempty"`
+	SnapshotSeq      uint64 `json:"snapshot_seq,omitempty"`
+	ContinuousEndSeq uint64 `json:"continuous_end_seq,omitempty"`
 }
 
 // TaskEventData is a stored task event pushed to connected clients.
@@ -219,13 +243,21 @@ type TaskEventData struct {
 
 // ErrorData 错误消息数据
 type ErrorData struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
+	Code             string `json:"code"`
+	Message          string `json:"message"`
+	Retryable        bool   `json:"retryable,omitempty"`
+	GapFromSeq       uint64 `json:"gap_from_seq,omitempty"`
+	GapToSeq         uint64 `json:"gap_to_seq,omitempty"`
+	ByteOffset       int64  `json:"byte_offset,omitempty"`
+	ContinuousEndSeq uint64 `json:"continuous_end_seq,omitempty"`
+	SnapshotSeq      uint64 `json:"snapshot_seq,omitempty"`
 }
 
-// ReconnectData 断线重连数据
+// ReconnectData 断线重连数据。
+// LastSequence 为可选单调游标，兼容仅传递 LastMessageID 的旧客户端。
 type ReconnectData struct {
 	LastMessageID string `json:"last_message_id"`
+	LastSequence  uint64 `json:"last_sequence,omitempty"`
 }
 
 // NewMessage 创建新消息

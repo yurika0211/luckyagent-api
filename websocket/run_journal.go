@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sort"
 	"time"
 )
 
@@ -54,6 +55,11 @@ func (s *RunStore) loadLocked(entry *runSession) error {
 		}
 	}
 	entry.indexRuns()
+	if entry.loadErr == nil {
+		if entry.data.HighWaterSeq < entry.data.Sequence {
+			entry.data.HighWaterSeq = entry.data.Sequence
+		}
+	}
 	if entry.loadErr == nil && s.root != "" {
 		entry.loadErr = s.loadJournalLocked(entry)
 	}
@@ -73,6 +79,20 @@ func (s *RunStore) loadJournalLocked(entry *runSession) error {
 		return err
 	}
 	defer file.Close()
+	if len(entry.data.Gaps) > 0 {
+		lastGap := entry.data.Gaps[len(entry.data.Gaps)-1]
+		if lastGap.IsolatedFile != "" {
+			if bakRaw, bakErr := os.ReadFile(filepath.Join(s.root, lastGap.IsolatedFile)); bakErr == nil {
+				if curRaw, curErr := os.ReadFile(path); curErr == nil && bytes.Equal(curRaw, bakRaw) {
+					if err := replaceRunFile(path, nil); err != nil {
+						return err
+					}
+					entry.journalBytes = 0
+					return nil
+				}
+			}
+		}
+	}
 	reader := bufio.NewReader(file)
 	var validBytes int64
 	for {
@@ -100,27 +120,138 @@ func (s *RunStore) loadJournalLocked(entry *runSession) error {
 				entry.journalBytes = validBytes
 				return nil
 			}
-			return fmt.Errorf("invalid websocket journal record at byte %d: %w", validBytes, err)
+			return s.isolateCorruptJournalLocked(entry, path, validBytes, nil, "corrupt_journal")
 		}
 		if record.Version != 1 || record.SessionID != entry.data.SessionID || record.Sequence == 0 || (record.Run == nil) == (record.Event == nil) {
-			return fmt.Errorf("invalid websocket journal record at byte %d", validBytes)
+			return s.isolateCorruptJournalLocked(entry, path, validBytes, nil, "corrupt_journal")
 		}
 		if record.Run != nil && record.Run.SessionID != record.SessionID {
-			return fmt.Errorf("websocket journal run session mismatch at byte %d", validBytes)
+			return s.isolateCorruptJournalLocked(entry, path, validBytes, nil, "corrupt_journal")
 		}
 		if record.Sequence > entry.data.Sequence {
 			if record.Sequence != entry.data.Sequence+1 {
-				return fmt.Errorf("websocket journal sequence gap at byte %d", validBytes)
+				return s.isolateCorruptJournalLocked(entry, path, validBytes, &record, "sequence_gap")
 			}
 			if record.Run != nil {
 				entry.setRun(*record.Run)
 			} else {
-				entry.data.Events = append(entry.data.Events, cloneMessage(record.Event))
+				ev := cloneMessage(record.Event)
+				if ev.Sequence == 0 {
+					ev.Sequence = record.Sequence
+				}
+				entry.data.Events = append(entry.data.Events, ev)
 			}
 			entry.data.Sequence = record.Sequence
+			if entry.data.Sequence > entry.data.HighWaterSeq {
+				entry.data.HighWaterSeq = entry.data.Sequence
+			}
 		}
 		validBytes += int64(len(line))
 	}
+}
+
+type salvagedJournalRun struct {
+	seq uint64
+	run RunRecord
+}
+
+// isolateCorruptJournalLocked quarantines an interior corruption or sequence gap
+// without discarding historical run idempotency records or resetting sequence
+// high-water marks. Contiguous events strictly prior to faultOffset remain
+// intact, active runs are marked interrupted so Restoreable never re-runs them,
+// the raw journal is preserved in a .bak archive, and Sequence/HighWaterSeq
+// advance beyond every observed sequence before rotating the active journal.
+func (s *RunStore) isolateCorruptJournalLocked(entry *runSession, path string, faultOffset int64, triggerRecord *journalRecord, reason string) error {
+	rawJournal, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	continuousEndSeq := entry.data.Sequence
+	expectedSeq := continuousEndSeq + 1
+	maxSeq := max(entry.data.Sequence, entry.data.HighWaterSeq)
+	var actualSeq uint64
+	if triggerRecord != nil {
+		actualSeq = triggerRecord.Sequence
+		if triggerRecord.Sequence > maxSeq {
+			maxSeq = triggerRecord.Sequence
+		}
+	}
+
+	salvagedByID := make(map[string]salvagedJournalRun)
+	if faultOffset >= 0 && int(faultOffset) < len(rawJournal) {
+		for _, rawLine := range bytes.SplitAfter(rawJournal[faultOffset:], []byte{'\n'}) {
+			if len(rawLine) == 0 || rawLine[len(rawLine)-1] != '\n' {
+				continue
+			}
+			var rec journalRecord
+			if err := json.Unmarshal(rawLine, &rec); err != nil {
+				continue
+			}
+			if rec.Version != 1 || rec.SessionID != entry.data.SessionID || rec.Sequence == 0 || (rec.Run == nil) == (rec.Event == nil) {
+				continue
+			}
+			if rec.Run != nil && rec.Run.SessionID != rec.SessionID {
+				continue
+			}
+			if rec.Sequence > maxSeq {
+				maxSeq = rec.Sequence
+			}
+			if rec.Run != nil {
+				if prev, ok := salvagedByID[rec.Run.ID]; !ok || rec.Sequence > prev.seq {
+					salvagedByID[rec.Run.ID] = salvagedJournalRun{seq: rec.Sequence, run: cloneRun(*rec.Run)}
+				}
+			}
+		}
+	}
+
+	salvagedList := make([]salvagedJournalRun, 0, len(salvagedByID))
+	for _, item := range salvagedByID {
+		salvagedList = append(salvagedList, item)
+	}
+	sort.Slice(salvagedList, func(i, j int) bool { return salvagedList[i].seq < salvagedList[j].seq })
+	for _, item := range salvagedList {
+		entry.setRun(item.run)
+	}
+
+	now := time.Now().UTC()
+	for _, run := range entry.data.Runs {
+		if run != nil && isActive(run.State) {
+			run.State = "interrupted"
+			run.UpdatedAt = now
+		}
+	}
+
+	bakPath := s.sessionPath(entry.data.SessionID, fmt.Sprintf("gap-%d.jsonl.bak", expectedSeq))
+	if err := replaceRunFile(bakPath, rawJournal); err != nil {
+		return err
+	}
+
+	entry.data.Gaps = append(entry.data.Gaps, SequenceGap{
+		FromSeq:      expectedSeq,
+		ToSeq:        maxSeq + 1,
+		ContinuousTo: continuousEndSeq,
+		ActualSeq:    actualSeq,
+		HighWaterSeq: maxSeq,
+		ByteOffset:   faultOffset,
+		IsolatedFile: filepath.Base(bakPath),
+		Reason:       reason,
+		DetectedAt:   now,
+	})
+	entry.data.Sequence = maxSeq
+	entry.data.HighWaterSeq = maxSeq
+
+	if err := s.checkpointLocked(entry); err != nil {
+		return err
+	}
+	slog.Warn("isolated damaged websocket journal",
+		"session", entry.data.SessionID,
+		"reason", reason,
+		"byte_offset", faultOffset,
+		"expected_seq", expectedSeq,
+		"actual_seq", actualSeq,
+		"high_water_seq", maxSeq,
+		"isolated_file", filepath.Base(bakPath))
+	return nil
 }
 
 func truncateJournal(path string, length int64) error {
@@ -136,9 +267,14 @@ func truncateJournal(path string, length int64) error {
 }
 
 func (s *RunStore) appendLocked(entry *runSession, record journalRecord) error {
-	record.Version, record.SessionID, record.Sequence = 1, entry.data.SessionID, entry.data.Sequence+1
+	nextSeq := max(entry.data.Sequence, entry.data.HighWaterSeq) + 1
+	record.Version, record.SessionID, record.Sequence = 1, entry.data.SessionID, nextSeq
+	if record.Event != nil {
+		record.Event.Sequence = nextSeq
+	}
 	if s.root == "" {
-		entry.data.Sequence = record.Sequence
+		entry.data.Sequence = nextSeq
+		entry.data.HighWaterSeq = nextSeq
 		return nil
 	}
 	raw, err := json.Marshal(record)
@@ -184,6 +320,9 @@ func (s *RunStore) appendLocked(entry *runSession, record journalRecord) error {
 		}
 	}
 	entry.data.Sequence = record.Sequence
+	if record.Sequence > entry.data.HighWaterSeq {
+		entry.data.HighWaterSeq = record.Sequence
+	}
 	entry.journalBytes = info.Size() + int64(len(raw))
 	return nil
 }
