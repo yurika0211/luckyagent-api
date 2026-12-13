@@ -11,12 +11,46 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 )
 
 type runRecoveryMetadata struct {
 	sessionID string
 	sequence  uint64
 	runs      []*RunRecord
+	// prefixMissing marks a journal whose snapshot is absent or unreadable.
+	// Such a journal starts after the lost prefix (the first checkpoint holds
+	// sequence 1), so its first record defines where contiguity is checked from.
+	prefixMissing bool
+}
+
+// corruptRecoveryError marks content that cannot be decoded or violates the
+// file format. Open, read, permission and unsupported-version errors are not
+// corruption: they say nothing about the file's bytes, so nothing may be moved.
+type corruptRecoveryError struct{ err error }
+
+func (e corruptRecoveryError) Error() string { return e.err.Error() }
+func (e corruptRecoveryError) Unwrap() error { return e.err }
+
+func corruptRecovery(err error) error { return corruptRecoveryError{err} }
+
+// isRecoveryCorruption reports decode and format failures. An empty or
+// truncated file surfaces as EOF from the decoder and counts as corruption.
+func isRecoveryCorruption(err error) bool {
+	var corrupt corruptRecoveryError
+	var syntax *json.SyntaxError
+	var typed *json.UnmarshalTypeError
+	return errors.As(err, &corrupt) || errors.As(err, &syntax) || errors.As(err, &typed) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+// quarantineRecoveryFile moves an undecodable file aside so the session's next
+// load starts clean instead of failing forever. The bytes are kept for
+// inspection; recovery ignores the renamed file.
+func quarantineRecoveryFile(path string) (string, error) {
+	now := time.Now().UTC()
+	target := fmt.Sprintf("%s.corrupt-%s-%09d", path, now.Format("20060102T150405Z"), now.Nanosecond())
+	return target, os.Rename(path, target)
 }
 
 // scanRunSnapshot reads metadata up to the event field in the canonical format.
@@ -32,7 +66,7 @@ func scanRunSnapshot(path string) (runRecoveryMetadata, error) {
 	if token, err := decoder.Token(); err != nil {
 		return metadata, err
 	} else if token != json.Delim('{') {
-		return metadata, errors.New("expected websocket snapshot object")
+		return metadata, corruptRecovery(errors.New("expected websocket snapshot object"))
 	}
 	haveRuns, haveSequence, haveVersion := false, false, false
 	for decoder.More() {
@@ -84,7 +118,7 @@ func scanRecoveryRunArray(decoder *json.Decoder) ([]*RunRecord, error) {
 		return nil, err
 	}
 	if token != json.Delim('[') {
-		return nil, errors.New("expected websocket runs array")
+		return nil, corruptRecovery(errors.New("expected websocket runs array"))
 	}
 	var active []*RunRecord
 	for decoder.More() {
@@ -100,14 +134,23 @@ func scanRecoveryRunArray(decoder *json.Decoder) ([]*RunRecord, error) {
 	return active, err
 }
 
-func (s *RunStore) scanRestoreableDiskRuns(cached map[string]bool) []RunRecord {
+// scanRestoreableDiskRuns returns the restoreable runs of sessions not cached in
+// memory. The error joins I/O failures (permissions, unreadable directory,
+// failed quarantine) that kept a session from being scanned; corrupt content is
+// only logged, since it is not something the host can act on.
+func (s *RunStore) scanRestoreableDiskRuns(cached map[string]bool) ([]RunRecord, error) {
 	if s.root == "" {
-		return nil
+		return nil, nil
 	}
 	files, err := os.ReadDir(s.root)
 	if err != nil {
-		return nil
+		if !os.IsNotExist(err) {
+			slog.Warn("websocket recovery directory scan failed", "dir", s.root, "error", err)
+			return nil, fmt.Errorf("scan websocket recovery directory: %w", err)
+		}
+		return nil, nil
 	}
+	var problems []error
 	type recoveryFiles struct{ snapshot, journal string }
 	groups := make(map[string]*recoveryFiles)
 	excluded := make(map[string]bool, len(cached))
@@ -152,26 +195,48 @@ func (s *RunStore) scanRestoreableDiskRuns(cached map[string]bool) []RunRecord {
 	for _, base := range bases {
 		group := groups[base]
 		var metadata runRecoveryMetadata
+		metadata.prefixMissing = group.snapshot == ""
 		if group.snapshot != "" {
-			metadata, err = scanRunSnapshot(group.snapshot)
-		} else {
-			err = nil
+			var snapshotErr error
+			metadata, snapshotErr = scanRunSnapshot(group.snapshot)
+			if snapshotErr != nil {
+				if !isRecoveryCorruption(snapshotErr) {
+					// Permission, device or unsupported-version failures do not
+					// show the file is damaged: leave it and report the error.
+					slog.Warn("websocket recovery metadata scan failed", "file", base, "part", "snapshot", "error", snapshotErr)
+					problems = append(problems, fmt.Errorf("websocket recovery snapshot %s: %w", base, snapshotErr))
+					continue
+				}
+				// Left in place, the damaged snapshot makes every later load of
+				// this session fail. An empty file is damage too: snapshots are
+				// published by rename, so a zero-length one is a lost write.
+				quarantine, renameErr := quarantineRecoveryFile(group.snapshot)
+				if renameErr != nil {
+					slog.Warn("websocket recovery could not quarantine corrupt snapshot", "file", base, "error", renameErr)
+					problems = append(problems, fmt.Errorf("quarantine websocket snapshot %s: %w", base, renameErr))
+					continue
+				}
+				slog.Warn("websocket recovery quarantined corrupt snapshot", "file", base, "quarantine", filepath.Base(quarantine), "error", snapshotErr)
+				if group.journal == "" {
+					continue
+				}
+				metadata = runRecoveryMetadata{prefixMissing: true}
+			}
 		}
-		if err != nil {
-			slog.Warn("websocket recovery metadata scan failed", "file", base, "error", err)
-			continue
-		}
-		if seen[metadata.sessionID] {
+		if metadata.sessionID != "" && seen[metadata.sessionID] {
 			continue
 		}
 		if group.journal != "" {
-			metadata, err = scanRecoveryJournal(group.journal, metadata)
-		}
-		if err != nil {
-			// Restoreable has no error return. Skip the entire session rather
-			// than resume stale snapshot state after a corrupt journal update.
-			slog.Warn("websocket recovery metadata scan failed", "file", base, "error", err)
-			continue
+			next, journalErr := scanRecoveryJournal(group.journal, metadata)
+			if journalErr != nil {
+				// A corrupt journal must not revive stale snapshot runs.
+				slog.Warn("websocket recovery metadata scan failed", "file", base, "part", "journal", "error", journalErr)
+				if !isRecoveryCorruption(journalErr) {
+					problems = append(problems, fmt.Errorf("websocket recovery journal %s: %w", base, journalErr))
+				}
+				continue
+			}
+			metadata = next
 		}
 		if metadata.sessionID == "" || seen[metadata.sessionID] {
 			continue
@@ -179,7 +244,7 @@ func (s *RunStore) scanRestoreableDiskRuns(cached map[string]bool) []RunRecord {
 		seen[metadata.sessionID] = true
 		result = append(result, restoreableRunRecords(metadata.sessionID, metadata.runs)...)
 	}
-	return result
+	return result, errors.Join(problems...)
 }
 
 type journalRecoveryRecord struct {
@@ -216,16 +281,22 @@ func scanRecoveryJournal(path string, metadata runRecoveryMetadata) (runRecovery
 			break
 		}
 		if readErr != nil {
+			if !isRecoveryCorruption(readErr) {
+				return metadata, readErr
+			}
 			if journalTailOnly(file, offset) {
 				break
 			}
-			return metadata, fmt.Errorf("invalid websocket journal metadata at byte %d: %w", offset, readErr)
+			return metadata, corruptRecovery(fmt.Errorf("invalid websocket journal metadata at byte %d: %w", offset, readErr))
 		}
 		nextOffset, err := recoveryRecordEnd(file, offset+decoder.InputOffset())
 		if errors.Is(err, io.EOF) {
 			break
 		} // final row lacks its commit newline
 		if err != nil {
+			if !isRecoveryCorruption(err) {
+				return metadata, err
+			}
 			if journalTailOnly(file, offset) {
 				break
 			}
@@ -235,14 +306,19 @@ func scanRecoveryJournal(path string, metadata runRecoveryMetadata) (runRecovery
 			metadata.sessionID = record.sessionID
 		}
 		if record.version != 1 || record.sessionID == "" || record.sessionID != metadata.sessionID || record.sequence == 0 || (record.run != nil) == record.hasEvent {
-			return metadata, fmt.Errorf("invalid websocket journal metadata at byte %d", offset)
+			return metadata, corruptRecovery(fmt.Errorf("invalid websocket journal metadata at byte %d", offset))
 		}
 		if record.run != nil && record.run.SessionID != record.sessionID {
-			return metadata, errors.New("websocket journal run session mismatch")
+			return metadata, corruptRecovery(errors.New("websocket journal run session mismatch"))
+		}
+		if metadata.prefixMissing {
+			// The snapshot holding the earlier sequences is gone. Contiguity is
+			// still enforced from this first record onward.
+			metadata.sequence, metadata.prefixMissing = record.sequence-1, false
 		}
 		if record.sequence > metadata.sequence {
 			if record.sequence != metadata.sequence+1 {
-				return metadata, errors.New("websocket journal sequence gap")
+				return metadata, corruptRecovery(errors.New("websocket journal sequence gap"))
 			}
 			if record.run != nil {
 				if isActive(record.run.State) {
