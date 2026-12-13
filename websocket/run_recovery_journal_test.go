@@ -177,6 +177,58 @@ func TestRecoverySnapshotSequenceKeepsOldJournalFromResurrectingRun(t *testing.T
 	}
 }
 
+func TestRecoverySkipsACorruptSnapshotWhenAnotherSessionJournalIsIntact(t *testing.T) {
+	store := NewRunStore(t.TempDir())
+	if _, _, err := store.CreateRun(testRun("good", "run")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(store.root, "broken.json"), []byte(`{"session_id":`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runs := NewRunStore(store.root).Restoreable()
+	if len(runs) != 1 || runs[0].SessionID != "good" || runs[0].ID != "run" {
+		t.Fatalf("intact session was dropped with the corrupt snapshot: %#v", runs)
+	}
+}
+
+func TestRecoveryUsesJournalWhenSnapshotIsCorrupt(t *testing.T) {
+	store := NewRunStore(t.TempDir())
+	run := testRun("s", "run")
+	raw, err := json.Marshal(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	journal := []byte(`{"version":1,"session_id":"s","sequence":1,"run":` + string(raw) + "}\n")
+	base := filepath.Join(store.root, "session-s")
+	if err := os.WriteFile(base+".json", []byte(`{"session_id":`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(base+".jsonl", journal, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runs := store.Restoreable()
+	if len(runs) != 1 || runs[0].SessionID != "s" || runs[0].ID != "run" || runs[0].State != "queued" {
+		t.Fatalf("journal did not recover the active run: %#v", runs)
+	}
+}
+
+func TestRecoveryDropsTheGroupWhenSnapshotAndJournalAreBothCorrupt(t *testing.T) {
+	store := NewRunStore(t.TempDir())
+	if _, _, err := store.CreateRun(testRun("s", "run")); err != nil {
+		t.Fatal(err)
+	}
+	base := strings.TrimSuffix(store.sessionPath("s", "jsonl"), ".jsonl")
+	if err := os.WriteFile(base+".json", []byte(`{"session_id":`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(base+".jsonl", []byte("not-json\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if runs := NewRunStore(store.root).Restoreable(); len(runs) != 0 {
+		t.Fatalf("corrupt pair was restored: %#v", runs)
+	}
+}
+
 func TestRecoveryJournalKeepsLatestActiveMetadataAndCreationOrder(t *testing.T) {
 	store := NewRunStore(t.TempDir())
 	first, second := testRun("s", "first"), testRun("s", "second")

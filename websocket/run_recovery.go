@@ -106,6 +106,9 @@ func (s *RunStore) scanRestoreableDiskRuns(cached map[string]bool) []RunRecord {
 	}
 	files, err := os.ReadDir(s.root)
 	if err != nil {
+		if !os.IsNotExist(err) {
+			slog.Warn("websocket recovery directory scan failed", "dir", s.root, "error", err)
+		}
 		return nil
 	}
 	type recoveryFiles struct{ snapshot, journal string }
@@ -152,25 +155,29 @@ func (s *RunStore) scanRestoreableDiskRuns(cached map[string]bool) []RunRecord {
 	for _, base := range bases {
 		group := groups[base]
 		var metadata runRecoveryMetadata
+		var snapshotErr error
 		if group.snapshot != "" {
-			metadata, err = scanRunSnapshot(group.snapshot)
-		} else {
-			err = nil
+			metadata, snapshotErr = scanRunSnapshot(group.snapshot)
+			if snapshotErr != nil {
+				slog.Warn("websocket recovery metadata scan failed", "file", base, "part", "snapshot", "error", snapshotErr)
+				if group.journal == "" {
+					continue
+				}
+				metadata = runRecoveryMetadata{}
+			}
 		}
-		if err != nil {
-			slog.Warn("websocket recovery metadata scan failed", "file", base, "error", err)
-			continue
-		}
-		if seen[metadata.sessionID] {
+		if metadata.sessionID != "" && seen[metadata.sessionID] {
 			continue
 		}
 		if group.journal != "" {
-			metadata, err = scanRecoveryJournal(group.journal, metadata)
-		}
-		if err != nil {
-			// Restoreable has no error return. Skip the entire session rather
-			// than resume stale snapshot state after a corrupt journal update.
-			slog.Warn("websocket recovery metadata scan failed", "file", base, "error", err)
+			next, journalErr := scanRecoveryJournal(group.journal, metadata)
+			if journalErr != nil {
+				// A corrupt journal must not revive stale snapshot runs.
+				slog.Warn("websocket recovery metadata scan failed", "file", base, "part", "journal", "error", journalErr)
+				continue
+			}
+			metadata = next
+		} else if snapshotErr != nil {
 			continue
 		}
 		if metadata.sessionID == "" || seen[metadata.sessionID] {
