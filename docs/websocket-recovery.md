@@ -25,11 +25,38 @@ Sessions already cached in memory remain authoritative. A store with an empty
 disk root still reports its in-memory active runs. Returned recovery records
 copy the attachment slice and retain task IDs, parent IDs and iteration limits.
 
-Hidden and temporary files are ignored. Unreadable metadata, inconsistent
-session or sequence data, and middle-of-journal corruption skip the whole
-session with a warning, rather than recovering stale snapshot state. A partial
-or invalid final journal record is ignored as an uncommitted tail; the next
-full load repairs it before a mutation. Startup scanning does not change files.
+Hidden and temporary files are ignored. Inconsistent session or sequence data
+and middle-of-journal corruption skip the whole session with a warning, rather
+than recovering stale snapshot state. A partial or invalid final journal record
+is ignored as an uncommitted tail; the next full load repairs it before a
+mutation.
+
+## Damaged and unreadable files
+
+Only decode and format failures count as corruption. An undecodable snapshot,
+including an empty one, is renamed to `<name>.json.corrupt-<UTC timestamp>` so
+the session's next `CreateRun` or `UpdateRun` loads cleanly instead of failing on
+every attempt. The bytes are kept; recovery ignores the renamed file and nothing
+deletes it. A zero-length snapshot cannot come from the writer, which publishes
+snapshots by rename, so it is treated as a lost write. An empty journal is
+normal (it is rotated after every checkpoint) and is left alone.
+
+A session whose snapshot is absent or was quarantined is recovered from its
+journal alone. The first checkpoint holds sequence 1, so the journal starts
+after the lost prefix: contiguity is checked from its first record, and a gap
+inside the journal still skips the session. Runs that existed only in the lost
+snapshot cannot be restored. The full loader later records the missing prefix as
+a sequence gap and marks those runs interrupted.
+
+Permission, device and unsupported-snapshot-version errors say nothing about a
+file's content, so those files are never renamed and the session is skipped.
+`RestoreableWithError` returns these errors, joined, together with the runs of
+every other session; `Restoreable` only logs them. A corrupt journal is logged
+and skipped but not renamed, because the full loader already isolates it.
+
+Startup scanning changes files only to quarantine a damaged snapshot. The
+scan examines metadata up to the events field, so damage later in a snapshot is
+found by the full loader, not here.
 
 Metadata scanning is separate from full replay validation; a successful startup
 scan does not prove the event history is intact. Hosts use `ReplayWithError` or

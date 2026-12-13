@@ -558,7 +558,18 @@ func (s *RunStore) ActiveRuns(sessionID string) []RunRecord {
 	return result
 }
 
+// Restoreable returns queued and running runs for the host to resume. Failures
+// that kept a session from being scanned are logged; RestoreableWithError also
+// returns them.
 func (s *RunStore) Restoreable() []RunRecord {
+	runs, _ := s.RestoreableWithError()
+	return runs
+}
+
+// RestoreableWithError is Restoreable plus the I/O errors (such as permission
+// denied) that left sessions unscanned. Those sessions' files are not modified.
+// The runs of every other session are still returned.
+func (s *RunStore) RestoreableWithError() ([]RunRecord, error) {
 	s.mu.Lock()
 	entries := make(map[string]*runSession, len(s.sessions))
 	for id, entry := range s.sessions {
@@ -579,9 +590,10 @@ func (s *RunStore) Restoreable() []RunRecord {
 		}
 		entry.mu.Unlock()
 	}
-	result = append(result, s.scanRestoreableDiskRuns(cached)...)
+	disk, err := s.scanRestoreableDiskRuns(cached)
+	result = append(result, disk...)
 	sort.SliceStable(result, func(i, j int) bool { return result[i].CreatedAt.Before(result[j].CreatedAt) })
-	return result
+	return result, err
 }
 
 func restoreableRunRecords(sessionID string, runs []*RunRecord) []RunRecord {
