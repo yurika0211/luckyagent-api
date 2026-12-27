@@ -92,12 +92,25 @@ func (s *RunStore) loadJournalLocked(entry *runSession) error {
 	if err != nil {
 		return err
 	}
-	defer file.Close()
+	// Windows cannot replace the journal while this reader is open. Keep
+	// the session lock across close, quarantine and rotation.
+	closeReader := func() error {
+		if file == nil {
+			return nil
+		}
+		err := file.Close()
+		file = nil
+		return err
+	}
+	defer closeReader()
 	if len(entry.data.Gaps) > 0 {
 		lastGap := entry.data.Gaps[len(entry.data.Gaps)-1]
 		if lastGap.IsolatedFile != "" {
 			if bakRaw, bakErr := os.ReadFile(filepath.Join(s.root, lastGap.IsolatedFile)); bakErr == nil {
 				if curRaw, curErr := os.ReadFile(path); curErr == nil && bytes.Equal(curRaw, bakRaw) {
+					if err := closeReader(); err != nil {
+						return err
+					}
 					if err := replaceRunFile(path, nil); err != nil {
 						return err
 					}
@@ -109,6 +122,12 @@ func (s *RunStore) loadJournalLocked(entry *runSession) error {
 	}
 	reader := bufio.NewReader(file)
 	var validBytes int64
+	isolate := func(record *journalRecord, reason string) error {
+		if err := closeReader(); err != nil {
+			return err
+		}
+		return s.isolateCorruptJournalLocked(entry, path, validBytes, record, reason)
+	}
 	for {
 		line, readErr := reader.ReadBytes('\n')
 		if errors.Is(readErr, io.EOF) {
@@ -134,17 +153,17 @@ func (s *RunStore) loadJournalLocked(entry *runSession) error {
 				entry.journalBytes = validBytes
 				return nil
 			}
-			return s.isolateCorruptJournalLocked(entry, path, validBytes, nil, "corrupt_journal")
+			return isolate(nil, "corrupt_journal")
 		}
 		if record.Version != 1 || record.SessionID != entry.data.SessionID || record.Sequence == 0 || (record.Run == nil) == (record.Event == nil) {
-			return s.isolateCorruptJournalLocked(entry, path, validBytes, nil, "corrupt_journal")
+			return isolate(nil, "corrupt_journal")
 		}
 		if record.Run != nil && record.Run.SessionID != record.SessionID {
-			return s.isolateCorruptJournalLocked(entry, path, validBytes, nil, "corrupt_journal")
+			return isolate(nil, "corrupt_journal")
 		}
 		if record.Sequence > entry.data.Sequence {
 			if record.Sequence != entry.data.Sequence+1 {
-				return s.isolateCorruptJournalLocked(entry, path, validBytes, &record, "sequence_gap")
+				return isolate(&record, "sequence_gap")
 			}
 			if record.Run != nil {
 				entry.setRun(*record.Run)

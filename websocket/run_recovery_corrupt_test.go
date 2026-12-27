@@ -185,9 +185,6 @@ func TestRecoveryEmptySnapshotIsCorruptButEmptyJournalIsNot(t *testing.T) {
 }
 
 func TestRecoveryIOErrorsPropagateWithoutQuarantine(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("permission bits do not apply to root")
-	}
 	for _, part := range []string{"json", "jsonl"} {
 		t.Run(part, func(t *testing.T) {
 			store := realLayoutSession(t, t.TempDir())
@@ -195,13 +192,10 @@ func TestRecoveryIOErrorsPropagateWithoutQuarantine(t *testing.T) {
 				t.Fatal(err)
 			}
 			path := store.sessionPath("s", part)
-			if err := os.Chmod(path, 0); err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+			wantErr := preventRecoveryRead(t, path)
 			runs, err := NewRunStore(store.root).RestoreableWithError()
-			if !errors.Is(err, os.ErrPermission) {
-				t.Fatalf("permission error did not propagate: %v", err)
+			if !errors.Is(err, wantErr) {
+				t.Fatalf("read error did not propagate: got %v, want %v", err, wantErr)
 			}
 			if len(runs) != 1 || runs[0].SessionID != "ok" {
 				t.Fatalf("other sessions must still be restored: %#v", runs)
