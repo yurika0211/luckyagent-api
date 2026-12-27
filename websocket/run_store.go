@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -162,6 +163,29 @@ func (s *RunStore) session(sessionID string) *runSession {
 	return entry
 }
 
+// existingSession avoids keeping a lock, run index and event history for
+// every miss. Only a writer or a possible on-disk session publishes an entry.
+// Never evict the shared lock while another caller may still own it.
+func (s *RunStore) existingSession(sessionID string) *runSession {
+	s.mu.Lock()
+	entry := s.sessions[sessionID]
+	s.mu.Unlock()
+	if entry != nil || s.root == "" {
+		return entry
+	}
+	// Stat outside the map lock. Errors other than absence go through the
+	// normal loader so that permission and recovery errors stay visible.
+	for _, extension := range []string{"json", "jsonl"} {
+		if _, err := os.Stat(s.sessionPath(sessionID, extension)); !errors.Is(err, os.ErrNotExist) {
+			return s.session(sessionID)
+		}
+	}
+	// A concurrent writer publishes its lock before touching the filesystem.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sessions[sessionID]
+}
+
 func (entry *runSession) indexRuns() {
 	entry.runs = make(map[string]int, len(entry.data.Runs))
 	for i, run := range entry.data.Runs {
@@ -256,7 +280,10 @@ func (s *RunStore) CreateRun(run RunRecord) (stored RunRecord, created bool, err
 
 // GetRun returns an independent copy of a run and any persistence load error.
 func (s *RunStore) GetRun(sessionID, runID string) (RunRecord, bool, error) {
-	entry := s.session(sessionID)
+	entry := s.existingSession(sessionID)
+	if entry == nil {
+		return RunRecord{}, false, nil
+	}
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 	if err := s.loadLocked(entry); err != nil {
@@ -270,7 +297,10 @@ func (s *RunStore) GetRun(sessionID, runID string) (RunRecord, bool, error) {
 }
 
 func (s *RunStore) UpdateRun(sessionID, runID string, update func(*RunRecord)) error {
-	entry := s.session(sessionID)
+	entry := s.existingSession(sessionID)
+	if entry == nil {
+		return nil
+	}
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 	if err := s.loadLocked(entry); err != nil {
@@ -405,7 +435,10 @@ func (s *RunStore) ReplayReconnect(sessionID string, lastSequence uint64, lastMe
 }
 
 func (s *RunStore) replayWithOptions(sessionID string, lastSequence uint64, lastMessageID string, reconnectActiveOnly bool) (ReplayResult, error) {
-	entry := s.session(sessionID)
+	entry := s.existingSession(sessionID)
+	if entry == nil {
+		return ReplayResult{SessionID: sessionID, Events: []*Message{}}, nil
+	}
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 	if err := s.loadLocked(entry); err != nil {
@@ -542,7 +575,10 @@ func cloneEventsForRuns(events []*Message, runIDs map[string]bool) []*Message {
 }
 
 func (s *RunStore) ActiveRuns(sessionID string) []RunRecord {
-	entry := s.session(sessionID)
+	entry := s.existingSession(sessionID)
+	if entry == nil {
+		return nil
+	}
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 	if s.loadLocked(entry) != nil {

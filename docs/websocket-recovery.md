@@ -74,3 +74,13 @@ An initial read publishes the session cache only after replay succeeds. A later
 read or recovery scan retries failed loads under the session lock. A scan reports
 unavailable sessions together with the healthy runs. A failed append rollback
 still blocks the session because disk commit status is uncertain.
+
+## Missing session reads
+
+GetRun, UpdateRun, ActiveRuns and reconnect replay first use an existing
+entry, then check snapshot and journal paths outside the map lock. If both
+paths are absent, a final map check observes any writer that published its
+lock meanwhile. Misses retain no entry. Only the normal loader handles
+existing files and unexpected filesystem errors. Live session locks are
+never evicted. This bounds retention from misses, not the number of real
+sessions.
