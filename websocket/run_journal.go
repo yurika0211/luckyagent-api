@@ -34,39 +34,53 @@ func (s *RunStore) loadLocked(entry *runSession) error {
 	if entry.loaded {
 		return entry.loadErr
 	}
+	// Initial reads can fail transiently. Publish only a fully replayed
+	// session. In contrast, a failed append rollback on a loaded session
+	// must remain blocked: its durable commit outcome is unknown.
+	next := &runSession{data: persistedSession{Version: 1, SessionID: entry.data.SessionID}}
+	entry.loadErr = s.readSession(next)
+	if entry.loadErr != nil {
+		return entry.loadErr
+	}
+	entry.data, entry.runs = next.data, next.runs
+	entry.journalBytes, entry.snapshotBytes = next.journalBytes, next.snapshotBytes
+	entry.lastPrune = next.lastPrune
 	entry.loaded = true
+	return nil
+}
+
+func (s *RunStore) readSession(entry *runSession) error {
 	if s.root != "" {
 		path := s.sessionPath(entry.data.SessionID, "json")
 		raw, err := os.ReadFile(path)
 		if err == nil {
 			var snapshot persistedSession
-			if err = json.Unmarshal(raw, &snapshot); err != nil {
-				entry.loadErr = fmt.Errorf("load websocket snapshot %s: %w", path, err)
-			} else if snapshot.SessionID != "" && snapshot.SessionID != entry.data.SessionID {
-				entry.loadErr = fmt.Errorf("websocket snapshot session mismatch: %s", path)
-			} else if snapshot.Version > 1 {
-				entry.loadErr = fmt.Errorf("unsupported websocket snapshot version %d", snapshot.Version)
-			} else {
-				snapshot.Version, snapshot.SessionID = 1, entry.data.SessionID
-				entry.data, entry.snapshotBytes = snapshot, int64(len(raw))
+			if err := json.Unmarshal(raw, &snapshot); err != nil {
+				return fmt.Errorf("load websocket snapshot %s: %w", path, err)
 			}
+			if snapshot.SessionID != "" && snapshot.SessionID != entry.data.SessionID {
+				return fmt.Errorf("websocket snapshot session mismatch: %s", path)
+			}
+			if snapshot.Version > 1 {
+				return fmt.Errorf("unsupported websocket snapshot version %d", snapshot.Version)
+			}
+			snapshot.Version, snapshot.SessionID = 1, entry.data.SessionID
+			entry.data, entry.snapshotBytes = snapshot, int64(len(raw))
 		} else if !errors.Is(err, os.ErrNotExist) {
-			entry.loadErr = err
+			return err
 		}
 	}
 	entry.indexRuns()
-	if entry.loadErr == nil {
-		if entry.data.HighWaterSeq < entry.data.Sequence {
-			entry.data.HighWaterSeq = entry.data.Sequence
+	if entry.data.HighWaterSeq < entry.data.Sequence {
+		entry.data.HighWaterSeq = entry.data.Sequence
+	}
+	if s.root != "" {
+		if err := s.loadJournalLocked(entry); err != nil {
+			return err
 		}
 	}
-	if entry.loadErr == nil && s.root != "" {
-		entry.loadErr = s.loadJournalLocked(entry)
-	}
-	if entry.loadErr == nil {
-		s.pruneLocked(entry)
-	}
-	return entry.loadErr
+	s.pruneLocked(entry)
+	return nil
 }
 
 func (s *RunStore) loadJournalLocked(entry *runSession) error {

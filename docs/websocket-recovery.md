@@ -67,3 +67,10 @@ scan does not prove the event history is intact. Hosts use `ReplayWithError` or
 No event history is deleted, no retention setting changes, and the reconnect
 cursor behavior is preserved. This implementation has not been benchmarked for
 RSS or startup duration, so no numerical memory reduction is claimed.
+
+## Retrying unavailable sessions
+
+An initial read publishes the session cache only after replay succeeds. A later
+read or recovery scan retries failed loads under the session lock. A scan reports
+unavailable sessions together with the healthy runs. A failed append rollback
+still blocks the session because disk commit status is uncertain.
