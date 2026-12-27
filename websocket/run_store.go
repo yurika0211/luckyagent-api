@@ -580,11 +580,14 @@ func (s *RunStore) RestoreableWithError() ([]RunRecord, error) {
 	// without creating runSession entries or retaining completed event histories.
 	cached := make(map[string]bool, len(entries))
 	var result []RunRecord
+	var problems []error
 	for id, entry := range entries {
 		entry.mu.Lock()
-		if entry.loaded {
+		if entry.loaded || entry.loadErr != nil {
 			cached[id] = true
-			if entry.loadErr == nil {
+			if err := s.loadLocked(entry); err != nil {
+				problems = append(problems, fmt.Errorf("recover websocket session %x: %w", stableSessionHash(id), err))
+			} else {
 				result = append(result, restoreableRunRecords(id, entry.data.Runs)...)
 			}
 		}
@@ -593,7 +596,7 @@ func (s *RunStore) RestoreableWithError() ([]RunRecord, error) {
 	disk, err := s.scanRestoreableDiskRuns(cached)
 	result = append(result, disk...)
 	sort.SliceStable(result, func(i, j int) bool { return result[i].CreatedAt.Before(result[j].CreatedAt) })
-	return result, err
+	return result, errors.Join(append(problems, err)...)
 }
 
 func restoreableRunRecords(sessionID string, runs []*RunRecord) []RunRecord {

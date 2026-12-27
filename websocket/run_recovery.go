@@ -159,7 +159,7 @@ func (s *RunStore) scanRestoreableDiskRuns(cached map[string]bool) ([]RunRecord,
 	}
 	for _, file := range files {
 		name := file.Name()
-		if file.IsDir() || strings.HasPrefix(name, ".") || strings.Contains(name, ".tmp.") {
+		if strings.HasPrefix(name, ".") || strings.Contains(name, ".tmp.") {
 			continue
 		}
 		extension := filepath.Ext(name)
