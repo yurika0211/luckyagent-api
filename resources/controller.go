@@ -71,6 +71,7 @@ type Options struct {
 	Delegates          *collab.DelegateManager
 	InstallDisabled    func() bool
 	EnsureOrchestrator func(string)
+	AllowAutonomyTask  func(*http.Request, *autonomy.QueueTask) bool
 	SendJSON           func(http.ResponseWriter, int, any)
 	SendError          func(http.ResponseWriter, string, int, string)
 }
@@ -80,6 +81,7 @@ type Controller struct {
 	delegateManager    *collab.DelegateManager
 	installDisabled    func() bool
 	ensureOrchestrator func(string)
+	allowAutonomyTask  func(*http.Request, *autonomy.QueueTask) bool
 	sendJSON           func(http.ResponseWriter, int, any)
 	sendError          func(http.ResponseWriter, string, int, string)
 }
@@ -91,5 +93,5 @@ func New(options Options) *Controller {
 	if options.SendError == nil {
 		options.SendError = transport.SendError
 	}
-	return &Controller{agent: options.Runtime, collabRegistry: options.Registry, delegateManager: options.Delegates, installDisabled: options.InstallDisabled, ensureOrchestrator: options.EnsureOrchestrator, sendJSON: options.SendJSON, sendError: options.SendError}
+	return &Controller{agent: options.Runtime, collabRegistry: options.Registry, delegateManager: options.Delegates, installDisabled: options.InstallDisabled, ensureOrchestrator: options.EnsureOrchestrator, allowAutonomyTask: options.AllowAutonomyTask, sendJSON: options.SendJSON, sendError: options.SendError}
 }

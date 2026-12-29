@@ -115,7 +115,9 @@ func (s *Controller) HandleAutonomyDashboard(w http.ResponseWriter, r *http.Requ
 		s.sendError(w, "invalid limit", http.StatusBadRequest, err.Error())
 		return
 	}
-	tasks, err := autonomyTasks(kit, r.URL.Query().Get("state"), limit)
+	tasks, err := autonomyTasks(kit, r.URL.Query().Get("state"), limit, func(task *autonomy.QueueTask) bool {
+		return s.allowAutonomyTask == nil || s.allowAutonomyTask(r, task)
+	})
 	if err != nil {
 		s.sendError(w, "invalid state", http.StatusBadRequest, err.Error())
 		return
@@ -157,7 +159,7 @@ func (s *Controller) HandleAutonomyTaskByID(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	task, ok := kit.Queue().Get(id)
-	if !ok {
+	if !ok || (s.allowAutonomyTask != nil && !s.allowAutonomyTask(r, task)) {
 		s.sendError(w, "autonomy task not found", http.StatusNotFound, id)
 		return
 	}
@@ -190,7 +192,7 @@ func (s *Controller) AutonomyKit() *autonomy.AutonomyKit {
 	return s.agent.Autonomy()
 }
 
-func autonomyTasks(kit *autonomy.AutonomyKit, rawState string, limit int) ([]autonomyTaskSummaryView, error) {
+func autonomyTasks(kit *autonomy.AutonomyKit, rawState string, limit int, allow ...func(*autonomy.QueueTask) bool) ([]autonomyTaskSummaryView, error) {
 	state := strings.TrimSpace(rawState)
 	if state != "" {
 		switch autonomy.TaskState(state) {
@@ -202,7 +204,7 @@ func autonomyTasks(kit *autonomy.AutonomyKit, rawState string, limit int) ([]aut
 	all := kit.Queue().ListAll()
 	tasks := make([]*autonomy.QueueTask, 0, len(all))
 	for _, task := range all {
-		if state == "" || string(task.State) == state {
+		if (state == "" || string(task.State) == state) && (len(allow) == 0 || allow[0](task)) {
 			tasks = append(tasks, task)
 		}
 	}
