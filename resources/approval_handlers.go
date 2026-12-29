@@ -32,7 +32,14 @@ func (s *Controller) HandleApprovals(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodGet:
-		approvals := s.agent.PendingApprovals()
+		var approvals []tool.PendingApproval
+		if scoped, ok := s.agent.(interface {
+			PendingApprovalsFor(context.Context) []tool.PendingApproval
+		}); ok {
+			approvals = scoped.PendingApprovalsFor(r.Context())
+		} else {
+			approvals = s.agent.PendingApprovals()
+		}
 		provider := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("provider")))
 		if provider != "" {
 			filtered := approvals[:0]
