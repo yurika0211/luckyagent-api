@@ -12,11 +12,13 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	transport "github.com/yurika0211/luckyagent-api"
 	logger "log/slog"
 )
 
 // Client represents a single websocket connection.
 type Client struct {
+	principal      transport.Principal
 	ID             string
 	SessionID      string
 	Conn           *websocket.Conn
@@ -497,6 +499,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	client := &Client{
+		principal:      transport.AuthenticatedPrincipal(r.Context()),
 		ID:             generateID(),
 		SessionID:      sessionID,
 		Conn:           conn,
@@ -726,3 +729,6 @@ func (c *Client) readLimit() int64 {
 	}
 	return 64 * 1024
 }
+
+// Principal returns the authenticated upgrade identity, never a client message field.
+func (c *Client) Principal() transport.Principal { return c.principal }

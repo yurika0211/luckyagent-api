@@ -206,7 +206,7 @@ func (s *Middleware) Authenticate(next http.Handler) http.Handler {
 		// 无配置 API Key 则仅允许本地访问。扫码签发的临时 key 仍可从局域网进入。
 		if len(s.config.APIKeys) == 0 {
 			if s.pairingKeyValid(apiKey) {
-				next.ServeHTTP(w, r)
+				next.ServeHTTP(w, authenticatedRequest(r, apiKey, false))
 				return
 			}
 			if !localRequestAllowed(r) {
@@ -235,9 +235,11 @@ func (s *Middleware) Authenticate(next http.Handler) http.Handler {
 
 		// 常量时间比较，防止 timing attack
 		valid := s.pairingKeyValid(apiKey)
+		configured := false
 		for _, k := range s.config.APIKeys {
 			if subtle.ConstantTimeCompare([]byte(k), []byte(apiKey)) == 1 {
 				valid = true
+				configured = true
 				break
 			}
 		}
@@ -252,7 +254,7 @@ func (s *Middleware) Authenticate(next http.Handler) http.Handler {
 			return
 		}
 
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(w, authenticatedRequest(r, apiKey, configured))
 	})
 }
 
